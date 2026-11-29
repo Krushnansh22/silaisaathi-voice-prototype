@@ -1,0 +1,579 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ChevronDown,
+  ChevronUp,
+  Mic,
+  MicOff,
+  SkipForward,
+} from 'lucide-react';
+import {
+  DraftOrder,
+  MicState,
+  TailoringOrder,
+  UiLanguage,
+  VoiceParseResult,
+} from '../types/order';
+import { computeBalance, parseVoiceUtterance } from '../utils/voiceParser';
+import {
+  detectTranscriptLanguage,
+  isSpeechRecognitionSupported,
+  startListening,
+} from '../utils/speechService';
+
+interface VoiceCaptureSheetProps {
+  existingOrders: TailoringOrder[];
+  language: UiLanguage;
+  onDraftReady: (draft: DraftOrder) => void;
+  onQueryDueTomorrow: () => void;
+  onOpenExistingOrder: (order: TailoringOrder) => void;
+  onCancel: () => void;
+  onAutoSwitchLanguage?: (lang: UiLanguage) => void;
+}
+
+const DEMO_CHIPS: Array<{ label: string; text: string }> = [
+  {
+    label: 'Meena order (EN)',
+    text: 'New blouse order for Meena, delivery Friday, 500 advance',
+  },
+  {
+    label: 'Meena order (Hinglish)',
+    text: 'Meena ka blouse Friday tak chahiye, paanch sau advance',
+  },
+  {
+    label: 'Meena order (हिंदी)',
+    text: 'मीना का ब्लाउज शुक्रवार तक चाहिए, 500 एडवांस',
+  },
+  {
+    label: 'Design + ₹1,500',
+    text: 'boat neck, sleeve 10 inches, total 1,500',
+  },
+  {
+    label: 'Simulate: Noisy speech',
+    text: '[noise]',
+  },
+  {
+    label: 'Simulate: Meena vs Mina',
+    text: 'New blouse order for Mina, delivery Friday, 500 advance',
+  },
+  {
+    label: 'Ask: What is due tomorrow?',
+    text: 'What is due tomorrow?',
+  },
+];
+
+function createEmptyDraft(): DraftOrder {
+  return {
+    customerName: '',
+    garmentType: '',
+    designNotes: '',
+    measurements: '',
+    deliveryDate: '',
+    fittingDate: '',
+    totalAmount: null,
+    advancePaid: 0,
+    balance: null,
+    status: 'Confirmed',
+    missingFields: [],
+  };
+}
+
+export function VoiceCaptureSheet({
+  existingOrders,
+  language,
+  onDraftReady,
+  onQueryDueTomorrow,
+  onOpenExistingOrder,
+  onCancel,
+  onAutoSwitchLanguage,
+}: VoiceCaptureSheetProps) {
+  const isHindi = language === 'hi';
+  const [micState, setMicState] = useState<MicState>('idle');
+  const [transcript, setTranscript] = useState('');
+  const [typedInput, setTypedInput] = useState('');
+  const [draft, setDraft] = useState<DraftOrder>(createEmptyDraft);
+  const [recovery, setRecovery] = useState<VoiceParseResult | null>(null);
+  const [skippedFields, setSkippedFields] = useState<string[]>([]);
+  const [showSimulator, setShowSimulator] = useState(true);
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  const [langSwitchBanner, setLangSwitchBanner] = useState<string | null>(null);
+
+  const stopListeningRef = useRef<(() => void) | null>(null);
+  const speechSupported = isSpeechRecognitionSupported();
+
+  useEffect(() => {
+    return () => {
+      if (stopListeningRef.current) stopListeningRef.current();
+    };
+  }, []);
+
+  const getNextMissingPrompt = (
+    current: DraftOrder,
+    skipped: string[]
+  ): { field: string; question: string } | null => {
+    if (!current.customerName && !skipped.includes('customerName')) {
+      return {
+        field: 'customerName',
+        question: isHindi
+          ? 'ग्राहक का नाम क्या है? (जैसे: मीना)'
+          : 'Who is the customer? (e.g., Meena)',
+      };
+    }
+    if (!current.garmentType && !skipped.includes('garmentType')) {
+      return {
+        field: 'garmentType',
+        question: isHindi
+          ? 'कौन सा कपड़ा सिलना है? (जैसे: ब्लाउज, कुर्ता)'
+          : 'Which garment is this order for? (e.g., Blouse, Kurta)',
+      };
+    }
+    if (!current.deliveryDate && !skipped.includes('deliveryDate')) {
+      return {
+        field: 'deliveryDate',
+        question: isHindi
+          ? 'डिलीवरी कब देनी है? (जैसे: शुक्रवार या 5 दिसंबर)'
+          : 'When is the delivery date? (e.g., Friday or 5 December)',
+      };
+    }
+    if (
+      (!current.designNotes || current.totalAmount === null) &&
+      !skipped.includes('detailsAndTotal')
+    ) {
+      return {
+        field: 'detailsAndTotal',
+        question: isHindi
+          ? 'डिज़ाइन, नाप या कुल राशि बताएं (जैसे: "बोट नेक, आस्तीन 10 इंच, कुल 1500")'
+          : 'Any design notes, measurements, or total amount? (e.g., "boat neck, sleeve 10 inches, total 1,500")',
+      };
+    }
+    return null;
+  };
+
+  const mergeAndAdvance = (
+    parsed: VoiceParseResult,
+    baseDraft: DraftOrder,
+    currentSkipped: string[]
+  ) => {
+    if (parsed.intent === 'query_due_tomorrow') {
+      onQueryDueTomorrow();
+      return;
+    }
+
+    const merged: DraftOrder = {
+      ...baseDraft,
+      customerName: parsed.extracted.customerName ?? baseDraft.customerName,
+      garmentType: parsed.extracted.garmentType ?? baseDraft.garmentType,
+      designNotes: parsed.extracted.designNotes ?? baseDraft.designNotes,
+      measurements: parsed.extracted.measurements ?? baseDraft.measurements,
+      deliveryDate: parsed.extracted.deliveryDate ?? baseDraft.deliveryDate,
+      totalAmount:
+        parsed.extracted.totalAmount !== undefined
+          ? parsed.extracted.totalAmount
+          : baseDraft.totalAmount,
+      advancePaid:
+        parsed.extracted.advancePaid !== undefined
+          ? parsed.extracted.advancePaid
+          : baseDraft.advancePaid,
+    };
+    merged.balance = computeBalance(merged.totalAmount, merged.advancePaid);
+
+    setDraft(merged);
+
+    if (parsed.recoveryType !== 'none') {
+      setRecovery(parsed);
+      setMicState('needs_confirmation');
+      return;
+    }
+
+    setRecovery(null);
+    const nextPrompt = getNextMissingPrompt(merged, currentSkipped);
+    if (!nextPrompt) {
+      setMicState('needs_confirmation');
+      onDraftReady(merged);
+    } else {
+      setMicState('idle');
+    }
+  };
+
+  const handleUtterance = (text: string) => {
+    setSpeechError(null);
+    setMicState('processing');
+    setTranscript(text);
+
+    // Auto-detect language from transcript and notify parent to switch if needed
+    const detectedLang = detectTranscriptLanguage(text);
+    if (detectedLang !== language && onAutoSwitchLanguage) {
+      onAutoSwitchLanguage(detectedLang);
+      setLangSwitchBanner(
+        detectedLang === 'hi'
+          ? 'हिंदी भाषण पहचाना गया — हिंदी मोड में बदल रहे हैं'
+          : 'English speech detected — switching to English mode'
+      );
+      window.setTimeout(() => setLangSwitchBanner(null), 3500);
+    }
+
+    const isSlotFill = Boolean(draft.customerName || draft.garmentType);
+    const parsed = parseVoiceUtterance(text, {
+      existingOrders,
+      isSlotFill,
+    });
+
+    mergeAndAdvance(parsed, draft, skippedFields);
+  };
+
+  const toggleMic = () => {
+    if (micState === 'listening') {
+      if (stopListeningRef.current) stopListeningRef.current();
+      setMicState('idle');
+      return;
+    }
+
+    setSpeechError(null);
+    setMicState('listening');
+    stopListeningRef.current = startListening({
+      lang: isHindi ? 'hi-IN' : 'en-IN',
+      onInterim: (_latestChunk, fullSoFar) => setTranscript(fullSoFar),
+      onFinal: (finalText) => {
+        handleUtterance(finalText);
+      },
+      onError: (reason) => {
+        setSpeechError(reason);
+        setMicState('idle');
+      },
+      onEnd: () => {
+        setMicState((prev) => (prev === 'listening' ? 'idle' : prev));
+      },
+    });
+  };
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!typedInput.trim()) return;
+    const text = typedInput.trim();
+    setTypedInput('');
+    handleUtterance(text);
+  };
+
+  const handleSkipPrompt = (field: string) => {
+    const nextSkipped = [...skippedFields, field];
+    setSkippedFields(nextSkipped);
+
+    const updated: DraftOrder = {
+      ...draft,
+      status: 'Needs details',
+      missingFields: [...new Set([...draft.missingFields, field])],
+    };
+    setDraft(updated);
+
+    const nextPrompt = getNextMissingPrompt(updated, nextSkipped);
+    if (!nextPrompt) {
+      onDraftReady(updated);
+    }
+  };
+
+  const resolveRecovery = (updates: Partial<DraftOrder>) => {
+    const updated: DraftOrder = {
+      ...draft,
+      ...updates,
+    };
+    updated.balance = computeBalance(updated.totalAmount, updated.advancePaid);
+    setDraft(updated);
+
+    // If duplicate matches were also attached after an ambiguous date, surface them next
+    if (recovery?.recoveryType === 'ambiguous_date' && recovery.duplicateMatches?.length) {
+      const dup = recovery.duplicateMatches;
+      setRecovery({
+        ...recovery,
+        recoveryType: 'duplicate_name',
+        recoveryMessage: `Which ${updated.customerName}: a new ${updated.garmentType.toLowerCase() || 'order'} or the existing ${dup[0].garmentType.toLowerCase()} order?`,
+      });
+      return;
+    }
+
+    setRecovery(null);
+    const nextPrompt = getNextMissingPrompt(updated, skippedFields);
+    if (!nextPrompt) {
+      onDraftReady(updated);
+    } else {
+      setMicState('idle');
+    }
+  };
+
+  const nextPrompt = !recovery ? getNextMissingPrompt(draft, skippedFields) : null;
+
+  return (
+    <div className="main-content sheet-container screen-enter">
+      <div className="sheet-top">
+        <button type="button" className="icon-text-btn" onClick={onCancel}>
+          <ArrowLeft size={16} />
+          <span>{isHindi ? 'रद्द करें' : 'Cancel'}</span>
+        </button>
+        <span className={`mic-state-pill ${micState}`}>
+          {micState.replace('_', ' ')}
+        </span>
+      </div>
+
+      {/* Language auto-switch banner */}
+      {langSwitchBanner && (
+        <div
+          role="status"
+          style={{
+            background: 'var(--accent-bg, #e8f4fd)',
+            border: '1px solid var(--accent-border, #90caf9)',
+            borderRadius: '8px',
+            padding: '8px 12px',
+            fontSize: '0.80rem',
+            fontWeight: 600,
+            color: 'var(--text-primary)',
+            textAlign: 'center',
+          }}
+        >
+          🌐 {langSwitchBanner}
+        </div>
+      )}
+
+      {/* Listening Box */}
+      <div className="listening-box">
+        <button
+          type="button"
+          className={`mic-circle-btn ${micState === 'listening' ? 'active' : ''}`}
+          onClick={toggleMic}
+          aria-label={micState === 'listening' ? 'Stop listening' : 'Start listening'}
+        >
+          {micState === 'listening' ? <MicOff size={28} /> : <Mic size={28} />}
+        </button>
+
+        <div style={{ fontSize: '0.88rem', fontWeight: 700 }}>
+          {micState === 'listening'
+            ? 'Listening... speak naturally'
+            : nextPrompt
+              ? nextPrompt.question
+              : 'Tap microphone or use a demo phrase below'}
+        </div>
+
+        {micState === 'listening' && (
+          <div className="voice-wave" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+          </div>
+        )}
+
+        <div className="transcript-box" aria-live="polite">
+          {transcript ? (
+            <span>“{transcript}”</span>
+          ) : (
+            <span className="transcript-placeholder">
+              Live transcript will appear here...
+            </span>
+          )}
+        </div>
+
+        {!speechSupported && (
+          <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+            Browser speech recognition unavailable here — type below or tap a Demo Chip.
+          </div>
+        )}
+        {speechError && (
+          <div style={{ fontSize: '0.78rem', color: 'var(--danger-text)' }}>{speechError}</div>
+        )}
+      </div>
+
+      {/* Safe Recovery Card */}
+      {recovery && (
+        <div className="recovery-card" role="alert">
+          <p className="recovery-title">
+            <AlertTriangle size={16} />
+            <span>{recovery.recoveryMessage}</span>
+          </p>
+
+          {recovery.recoveryType === 'ambiguous_date' && recovery.ambiguousDateISO && (
+            <div className="recovery-actions">
+              <button
+                type="button"
+                className="choice-btn primary"
+                onClick={() => resolveRecovery({ deliveryDate: recovery.ambiguousDateISO })}
+              >
+                Yes, {recovery.ambiguousDateLabel}
+              </button>
+              <button
+                type="button"
+                className="choice-btn"
+                onClick={() => {
+                  setRecovery(null);
+                  onDraftReady(draft);
+                }}
+              >
+                Pick date manually
+              </button>
+            </div>
+          )}
+
+          {recovery.recoveryType === 'low_confidence_name' && recovery.nameCandidates && (
+            <div className="recovery-actions">
+              {recovery.nameCandidates.map((candidate) => (
+                <button
+                  key={candidate}
+                  type="button"
+                  className="choice-btn primary"
+                  onClick={() => resolveRecovery({ customerName: candidate })}
+                >
+                  {candidate}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="choice-btn"
+                onClick={() => setRecovery(null)}
+              >
+                Type name instead
+              </button>
+            </div>
+          )}
+
+          {recovery.recoveryType === 'duplicate_name' && recovery.duplicateMatches && (
+            <div className="recovery-actions">
+              <button
+                type="button"
+                className="choice-btn primary"
+                onClick={() => resolveRecovery({})}
+              >
+                New {draft.garmentType || 'order'} for {draft.customerName}
+              </button>
+              {recovery.duplicateMatches.map((match) => (
+                <button
+                  key={match.id}
+                  type="button"
+                  className="choice-btn"
+                  onClick={() => onOpenExistingOrder(match)}
+                >
+                  Open existing: {match.garmentType}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {recovery.recoveryType === 'noise' && (
+            <div className="recovery-actions">
+              <button
+                type="button"
+                className="choice-btn primary"
+                onClick={() => {
+                  setRecovery(null);
+                  toggleMic();
+                }}
+              >
+                Repeat by voice
+              </button>
+              <button
+                type="button"
+                className="choice-btn"
+                onClick={() => setRecovery(null)}
+              >
+                Type below
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Partial Capture Preview + Skip Option */}
+      {(draft.customerName || draft.garmentType || draft.deliveryDate || draft.advancePaid > 0) && (
+        <div
+          style={{
+            padding: '10px 12px',
+            borderRadius: '10px',
+            border: '1px solid var(--border-color)',
+            background: 'var(--bg-surface)',
+            fontSize: '0.82rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          }}
+        >
+          <div style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>
+            Captured so far:
+          </div>
+          <div>
+            {[
+              draft.customerName && `Customer: ${draft.customerName}`,
+              draft.garmentType && `Garment: ${draft.garmentType}`,
+              draft.designNotes && `Design: ${draft.designNotes}`,
+              draft.measurements && `Measurements: ${draft.measurements}`,
+              draft.deliveryDate && `Delivery: ${draft.deliveryDate}`,
+              draft.totalAmount !== null && `Total: ₹${draft.totalAmount}`,
+              draft.advancePaid > 0 && `Advance: ₹${draft.advancePaid}`,
+            ]
+              .filter(Boolean)
+              .join(' • ')}
+          </div>
+          <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+            {nextPrompt && !recovery && (
+              <button
+                type="button"
+                className="icon-text-btn"
+                onClick={() => handleSkipPrompt(nextPrompt.field)}
+              >
+                <SkipForward size={14} />
+                <span>Skip (Needs details)</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-text-btn"
+              onClick={() => onDraftReady(draft)}
+            >
+              <span>Review & Edit Now</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Text Fallback Input */}
+      <form className="text-fallback-form" onSubmit={handleTextSubmit}>
+        <input
+          type="text"
+          className="text-input"
+          value={typedInput}
+          onChange={(e) => setTypedInput(e.target.value)}
+          placeholder="Type fallback (e.g. boat neck, total 1500)"
+          aria-label="Type order details"
+        />
+        <button type="submit" className="send-btn">
+          Send
+        </button>
+      </form>
+
+      {/* Demo Simulator Drawer */}
+      <div className="simulator-box">
+        <button
+          type="button"
+          className="simulator-toggle"
+          onClick={() => setShowSimulator((s) => !s)}
+          aria-expanded={showSimulator}
+        >
+          <span>Demo Utterance Simulator (for mic-free testing)</span>
+          {showSimulator ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        </button>
+
+        {showSimulator && (
+          <div className="chips-grid">
+            {DEMO_CHIPS.map((chip) => (
+              <button
+                key={chip.label}
+                type="button"
+                className="sim-chip"
+                onClick={() => handleUtterance(chip.text)}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
