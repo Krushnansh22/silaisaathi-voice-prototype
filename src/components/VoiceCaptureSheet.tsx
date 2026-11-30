@@ -16,11 +16,8 @@ import {
   VoiceParseResult,
 } from '../types/order';
 import { computeBalance, parseVoiceUtterance } from '../utils/voiceParser';
-import {
-  detectTranscriptLanguage,
-  isSpeechRecognitionSupported,
-  startListening,
-} from '../utils/speechService';
+import { detectLanguage } from '../utils/languageDetect';
+import { isSpeechRecognitionSupported, startListening } from '../utils/speechService';
 
 interface VoiceCaptureSheetProps {
   existingOrders: TailoringOrder[];
@@ -100,6 +97,10 @@ export function VoiceCaptureSheet({
   const [langSwitchBanner, setLangSwitchBanner] = useState<string | null>(null);
 
   const stopListeningRef = useRef<(() => void) | null>(null);
+  /** True while the microphone session is running (may outlive `micState`). */
+  const sessionActiveRef = useRef(false);
+  /** Always points at the latest utterance handler so long sessions never parse with a stale draft. */
+  const utteranceRef = useRef<(text: string, fromVoice?: boolean) => void>(() => {});
   const speechSupported = isSpeechRecognitionSupported();
 
   useEffect(() => {
@@ -192,18 +193,24 @@ export function VoiceCaptureSheet({
       setMicState('needs_confirmation');
       onDraftReady(merged);
     } else {
-      setMicState('idle');
+      // Stay in listening mode if the microphone session is still alive so the
+      // tailor can answer the next prompt hands-free.
+      setMicState(sessionActiveRef.current ? 'listening' : 'idle');
     }
   };
 
-  const handleUtterance = (text: string) => {
+  const handleUtterance = (text: string, fromVoice = false) => {
     setSpeechError(null);
     setMicState('processing');
-    setTranscript(text);
+    // Voice sessions stream the full heard text into the transcript box already;
+    // typed input and demo chips show exactly what was submitted.
+    if (!fromVoice) setTranscript(text);
 
-    // Auto-detect language from transcript and notify parent to switch if needed
-    const detectedLang = detectTranscriptLanguage(text);
-    if (detectedLang !== language && onAutoSwitchLanguage) {
+    // Auto-detect language from the transcript and notify the parent to switch.
+    // Hinglish (romanized Hindi) never triggers a switch — it parses cleanly
+    // in either UI mode, so flipping modes mid-conversation would be noisy.
+    const detectedLang = detectLanguage(text);
+    if (detectedLang !== 'hinglish' && detectedLang !== language && onAutoSwitchLanguage) {
       onAutoSwitchLanguage(detectedLang);
       setLangSwitchBanner(
         detectedLang === 'hi'
@@ -222,26 +229,37 @@ export function VoiceCaptureSheet({
     mergeAndAdvance(parsed, draft, skippedFields);
   };
 
+  // Keep the utterance handler fresh so a running mic session never parses
+  // against a stale draft / skipped-fields snapshot.
+  useEffect(() => {
+    utteranceRef.current = handleUtterance;
+  });
+
   const toggleMic = () => {
-    if (micState === 'listening') {
+    if (sessionActiveRef.current) {
+      sessionActiveRef.current = false;
       if (stopListeningRef.current) stopListeningRef.current();
+      stopListeningRef.current = null;
       setMicState('idle');
       return;
     }
 
     setSpeechError(null);
+    sessionActiveRef.current = true;
     setMicState('listening');
     stopListeningRef.current = startListening({
       lang: isHindi ? 'hi-IN' : 'en-IN',
       onInterim: (_latestChunk, fullSoFar) => setTranscript(fullSoFar),
-      onFinal: (finalText) => {
-        handleUtterance(finalText);
-      },
+      onFinal: (finalText) => utteranceRef.current(finalText, true),
       onError: (reason) => {
+        sessionActiveRef.current = false;
+        stopListeningRef.current = null;
         setSpeechError(reason);
         setMicState('idle');
       },
       onEnd: () => {
+        sessionActiveRef.current = false;
+        stopListeningRef.current = null;
         setMicState((prev) => (prev === 'listening' ? 'idle' : prev));
       },
     });
@@ -296,7 +314,7 @@ export function VoiceCaptureSheet({
     if (!nextPrompt) {
       onDraftReady(updated);
     } else {
-      setMicState('idle');
+      setMicState(sessionActiveRef.current ? 'listening' : 'idle');
     }
   };
 
@@ -463,7 +481,9 @@ export function VoiceCaptureSheet({
                 className="choice-btn primary"
                 onClick={() => {
                   setRecovery(null);
-                  toggleMic();
+                  // The mic may still be live after a noise recovery — only
+                  // start a fresh session when it is not already listening.
+                  if (!sessionActiveRef.current) toggleMic();
                 }}
               >
                 Repeat by voice

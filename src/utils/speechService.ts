@@ -145,9 +145,16 @@ export function startListening(options: ListenOptions): () => void {
     // Silence and user aborts are normal in continuous mode — onend restarts us.
     if (error === 'no-speech' || error === 'aborted') return;
     if (FATAL_ERRORS.has(error)) {
-      finish(error === 'not-allowed'
-        ? 'Microphone permission denied. Allow the mic and try again.'
-        : `Speech recognition error: ${error}`);
+      try {
+        recognition.stop();
+      } catch {
+        // Already stopped
+      }
+      finish(
+        error === 'not-allowed'
+          ? 'Microphone permission denied. Allow the mic and try again.'
+          : `Speech recognition error: ${error}`
+      );
     }
     // Anything else (e.g. network) is treated as transient: onend will retry.
   };
